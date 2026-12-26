@@ -1,5 +1,6 @@
 #include "source/extensions/load_balancing_policies/common/load_balancer_impl.h"
 
+#include <algorithm>
 #include <atomic>
 #include <bitset>
 #include <cstdint>
@@ -29,20 +30,6 @@ static const std::string RuntimeMinClusterSize = "upstream.zone_routing.min_clus
 static const std::string RuntimeForceLocalZoneMinSize =
     "upstream.zone_routing.force_local_zone.min_size";
 static const std::string RuntimePanicThreshold = "upstream.healthy_panic_threshold";
-
-// Returns true if the weights of all the hosts in the HostVector are equal.
-bool hostWeightsAreEqual(const HostVector& hosts) {
-  if (hosts.size() <= 1) {
-    return true;
-  }
-  const uint32_t weight = hosts[0]->weight();
-  for (size_t i = 1; i < hosts.size(); ++i) {
-    if (hosts[i]->weight() != weight) {
-      return false;
-    }
-  }
-  return true;
-}
 
 } // namespace
 
@@ -1032,12 +1019,22 @@ void EdfLoadBalancerBase::recalculateHostsInSlowStart(const HostVector& hosts) {
   }
 }
 
+bool EdfLoadBalancerBase::hostWeightsAreEqual(const HostVector& hosts, uint32_t priority) const {
+  if (hosts.size() <= 1) {
+    return true;
+  }
+  const uint32_t weight = baseHostWeight(*hosts.front(), priority);
+  return std::all_of(hosts.begin() + 1, hosts.end(), [this, weight, priority](const auto& host) {
+    return baseHostWeight(*host, priority) == weight;
+  });
+}
+
 void EdfLoadBalancerBase::refresh(uint32_t priority) {
   // Ensure that priority is within hostSetsPerPriority.
   if (priority >= priority_set_.hostSetsPerPriority().size()) {
     return;
   }
-  const auto add_hosts_source = [this](HostsSource source, const HostVector& hosts) {
+  const auto add_hosts_source = [this, priority](HostsSource source, const HostVector& hosts) {
     // Nuke existing scheduler if it exists.
     auto& scheduler = scheduler_[source] = Scheduler{};
     refreshHostSource(source);
@@ -1050,7 +1047,7 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
     // start mode we can rely on unweighted host pick to do optimal round robin and least-loaded
     // host selection with lower memory and CPU overhead.
     const bool in_slow_start = !noHostsAreInSlowStart();
-    if (hostWeightsAreEqual(hosts) && !in_slow_start) {
+    if (hostWeightsAreEqual(hosts, priority) && !in_slow_start) {
       // Skip edf creation.
       return;
     }
@@ -1080,7 +1077,7 @@ void EdfLoadBalancerBase::refresh(uint32_t priority) {
         // notification, this will only be stale until this host is next picked,
         // at which point it is reinserted into the EdfScheduler with its new
         // weight in chooseHost().
-        [this](const Host& host) { return hostWeight(host); }, seed_));
+        [this, priority](const Host& host) { return hostWeight(host, priority); }, seed_));
   };
   // Populate EdfSchedulers for each valid HostsSource value for the host set at this priority.
   const auto& host_set = priority_set_.hostSetsPerPriority()[priority];
@@ -1160,7 +1157,9 @@ HostConstSharedPtr EdfLoadBalancerBase::peekAnotherHost(LoadBalancerContext* con
   // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the source has 2 or
   // more hosts and either their original weights differ or it was built during a slow start window.
   if (scheduler.edf_ != nullptr) {
-    return scheduler.edf_->peekAgain([this](const Host& host) { return hostWeight(host); });
+    return scheduler.edf_->peekAgain([this, priority = hosts_source->priority_](const Host& host) {
+      return hostWeight(host, priority);
+    });
   } else {
     const HostVector& hosts_to_use = hostSourceToHosts(*hosts_source);
     if (hosts_to_use.empty()) {
@@ -1189,7 +1188,10 @@ HostConstSharedPtr EdfLoadBalancerBase::chooseHostOnce(LoadBalancerContext* cont
   // whether to use EDF or do unweighted (fast) selection. EDF is non-null iff the source has 2 or
   // more hosts and either their original weights differ or it was built during a slow start window.
   if (scheduler.edf_ != nullptr) {
-    auto host = scheduler.edf_->pickAndAdd([this](const Host& host) { return hostWeight(host); });
+    auto host =
+        scheduler.edf_->pickAndAdd([this, priority = hosts_source->priority_](const Host& host) {
+          return hostWeight(host, priority);
+        });
     return host;
   } else {
     const HostVector& hosts_to_use = hostSourceToHosts(*hosts_source);

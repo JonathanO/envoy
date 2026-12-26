@@ -11,7 +11,7 @@ uint64_t LeastRequestLoadBalancer::effectiveActiveRequests(const Host& host) con
   return active;
 }
 
-double LeastRequestLoadBalancer::hostWeight(const Host& host) const {
+double LeastRequestLoadBalancer::hostWeight(const Host& host, uint32_t) const {
   // This method is called to calculate the dynamic weight as following when all load balancing
   // weights are not equal:
   //

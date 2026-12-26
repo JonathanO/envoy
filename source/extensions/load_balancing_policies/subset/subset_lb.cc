@@ -49,9 +49,11 @@ SubsetLoadBalancer::SubsetLoadBalancer(const SubsetLoadBalancerConfig& lb_config
                                        const PrioritySet& priority_set,
                                        const PrioritySet* local_priority_set, ClusterLbStats& stats,
                                        Stats::Scope& scope, Runtime::Loader& runtime,
-                                       Random::RandomGenerator& random, TimeSource& time_source)
+                                       Random::RandomGenerator& random, TimeSource& time_source,
+                                       LoadBalancerFactorySharedPtr child_factory)
     : lb_config_(lb_config), cluster_info_(cluster_info), stats_(stats), scope_(scope),
       runtime_(runtime), random_(random), time_source_(time_source),
+      child_factory_(std::move(child_factory)),
       fallback_policy_(lb_config_.subsetInfo().fallbackPolicy()),
       metadata_fallback_policy_(lb_config_.subsetInfo().metadataFallbackPolicy()),
       default_subset_metadata_(lb_config_.subsetInfo().defaultSubset().fields().begin(),
@@ -715,12 +717,16 @@ SubsetLoadBalancer::PrioritySubsetImpl::PrioritySubsetImpl(const SubsetLoadBalan
   // Create at least one host set.
   getOrCreateHostSet(0);
 
-  thread_aware_lb_ =
-      subset_lb.lb_config_.createLoadBalancer(subset_lb.cluster_info_, *this, subset_lb.runtime_,
-                                              subset_lb.random_, subset_lb.time_source_);
-  ASSERT(thread_aware_lb_ != nullptr);
-  THROW_IF_NOT_OK(thread_aware_lb_->initialize());
-  lb_ = thread_aware_lb_->factory()->create({*this, original_local_priority_set_});
+  auto factory = subset_lb.child_factory_;
+  if (factory == nullptr) {
+    thread_aware_lb_ =
+        subset_lb.lb_config_.createLoadBalancer(subset_lb.cluster_info_, *this, subset_lb.runtime_,
+                                                subset_lb.random_, subset_lb.time_source_);
+    ASSERT(thread_aware_lb_ != nullptr);
+    THROW_IF_NOT_OK(thread_aware_lb_->initialize());
+    factory = thread_aware_lb_->factory();
+  }
+  lb_ = factory->create({*this, original_local_priority_set_});
 
   triggerCallbacks();
 }

@@ -29,8 +29,31 @@ public:
                                               Runtime::Loader& runtime,
                                               Envoy::Random::RandomGenerator& random,
                                               TimeSource& time_source) override {
-    return std::make_unique<WrrLocalityLoadBalancer>(lb_config, cluster_info, priority_set, runtime,
-                                                     random, time_source);
+    const auto* typed_lb_config = dynamic_cast<const WrrLocalityLbConfig*>(lb_config.ptr());
+    ASSERT(typed_lb_config != nullptr);
+    auto endpoint_picking_policy = typed_lb_config->endpoint_picking_policy_factory_.create(
+        *typed_lb_config->endpoint_picking_policy_config_, cluster_info, priority_set, runtime,
+        random, time_source);
+    return std::make_unique<WrrLocalityLoadBalancer>(cluster_info,
+                                                     std::move(endpoint_picking_policy));
+  }
+
+  Upstream::ThreadAwareLoadBalancerPtr
+  createForSubset(OptRef<const Upstream::LoadBalancerConfig> lb_config,
+                  const Upstream::ClusterInfo& cluster_info,
+                  const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
+                  Random::RandomGenerator& random, TimeSource& time_source) override {
+    const auto* typed_lb_config = dynamic_cast<const WrrLocalityLbConfig*>(lb_config.ptr());
+    ASSERT(typed_lb_config != nullptr);
+    auto endpoint_picking_policy =
+        typed_lb_config->endpoint_picking_policy_factory_.createForSubset(
+            *typed_lb_config->endpoint_picking_policy_config_, cluster_info, priority_set, runtime,
+            random, time_source);
+    if (endpoint_picking_policy == nullptr) {
+      return nullptr;
+    }
+    return std::make_unique<WrrLocalityLoadBalancer>(cluster_info,
+                                                     std::move(endpoint_picking_policy));
   }
 
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>

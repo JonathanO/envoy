@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -10,15 +11,18 @@
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/extensions/load_balancing_policies/round_robin/v3/round_robin.pb.h"
 #include "envoy/extensions/load_balancing_policies/round_robin/v3/round_robin.pb.validate.h"
+#include "envoy/extensions/load_balancing_policies/wrr_locality/v3/wrr_locality.pb.h"
 
 #include "source/common/common/logger.h"
 #include "source/common/config/metadata.h"
 #include "source/common/router/metadatamatchcriteria_impl.h"
+#include "source/common/thread_local/thread_local_impl.h"
 #include "source/common/upstream/upstream_impl.h"
 #include "source/extensions/load_balancing_policies/subset/config.h"
 
 #include "test/common/upstream/utility.h"
 #include "test/mocks/common.h"
+#include "test/mocks/event/mocks.h"
 #include "test/mocks/runtime/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/upstream/cluster_info.h"
@@ -28,10 +32,12 @@
 #include "test/mocks/upstream/load_balancer_context.h"
 #include "test/mocks/upstream/priority_set.h"
 #include "test/test_common/simulated_time_system.h"
+#include "test/test_common/status_utility.h"
 #include "test/test_common/struct_matchers.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "xds/data/orca/v3/orca_load_report.pb.h"
 
 using testing::Contains;
 using testing::NiceMock;
@@ -160,6 +166,317 @@ public:
 private:
   std::vector<Router::MetadataMatchCriterionConstSharedPtr> matches_;
 };
+
+testing::Matcher<uint32_t> pickCountNear(uint32_t expected) {
+  return testing::AllOf(testing::Ge(expected - 1), testing::Le(expected + 1));
+}
+
+class SubsetOrcaTest : public Event::TestUsingSimulatedTime, public testing::Test {
+protected:
+  void SetUp() override {
+    tls_.registerThread(dispatcher_, true);
+    ON_CALL(server_context_, mainThreadDispatcher()).WillByDefault(ReturnRef(dispatcher_));
+    ON_CALL(server_context_, threadLocal()).WillByDefault(ReturnRef(tls_));
+  }
+
+  void TearDown() override {
+    main_lb_.reset();
+    worker_lb_.reset();
+    tls_.shutdownGlobalThreading();
+    tls_.shutdownThread();
+  }
+
+  void initialize(bool wrr_locality = false, const std::string& slow_start_yaml = "") {
+    const std::string cswrr_yaml = R"EOF(
+name: envoy.load_balancing_policies.client_side_weighted_round_robin
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.client_side_weighted_round_robin.v3.ClientSideWeightedRoundRobin
+  blackout_period: 2s
+  weight_expiration_period: 5s
+  weight_update_period: 1s
+)EOF" + slow_start_yaml;
+    SubsetLbConfigProto config;
+    config.set_fallback_policy(SubsetLbConfigProto::DEFAULT_SUBSET);
+    config.set_locality_weight_aware(true);
+    (*config.mutable_default_subset()->mutable_fields())["stage"].set_string_value("canary");
+    config.add_subset_selectors()->add_keys("version");
+    config.add_subset_selectors()->add_keys("stage");
+    auto& child_config =
+        *config.mutable_subset_lb_policy()->add_policies()->mutable_typed_extension_config();
+    if (wrr_locality) {
+      envoy::extensions::load_balancing_policies::wrr_locality::v3::WrrLocality locality_config;
+      TestUtility::loadFromYaml(cswrr_yaml, *locality_config.mutable_endpoint_picking_policy()
+                                                 ->add_policies()
+                                                 ->mutable_typed_extension_config());
+      child_config.set_name("envoy.load_balancing_policies.wrr_locality");
+      ASSERT_TRUE(child_config.mutable_typed_config()->PackFrom(locality_config));
+    } else {
+      TestUtility::loadFromYaml(cswrr_yaml, child_config);
+    }
+    Extensions::LoadBalancingPolicies::Subset::SubsetLbFactory factory;
+    auto lb_config = factory.loadConfig(server_context_, config);
+    ASSERT_OK(lb_config.status());
+    config_ = std::move(lb_config.value());
+    timer_ = new testing::StrictMock<Event::MockTimer>(&dispatcher_);
+    EXPECT_CALL(*timer_, enableTimer(std::chrono::milliseconds(1000), nullptr))
+        .Times(testing::AnyNumber());
+    main_lb_ = factory.create(*config_, *info_, main_priorities_, runtime_, random_, simTime());
+    ASSERT_OK(main_lb_->initialize());
+    worker_lb_ = main_lb_->factory()->create({worker_priorities_});
+  }
+
+  using Metadata = std::map<std::string, std::string>;
+
+  envoy::config::core::v3::Metadata metadata(const Metadata& values) {
+    envoy::config::core::v3::Metadata result;
+    for (const auto& [key, value] : values) {
+      Config::Metadata::mutableMetadataValue(result, "envoy.lb", key).set_string_value(value);
+    }
+    return result;
+  }
+
+  HostSharedPtr host(uint32_t port, const Metadata& values, const std::string& zone = "") {
+    envoy::config::core::v3::Locality locality;
+    locality.set_zone(zone);
+    return makeTestHost(info_, fmt::format("tcp://127.0.0.1:{}", port), metadata(values), locality);
+  }
+
+  void updateHosts(uint32_t priority, const HostVector& hosts, const HostVector& added,
+                   const HostVector& removed = {}) {
+    updateHostsPerLocality(priority, {hosts}, {1}, added, removed);
+  }
+
+  void updateHostsPerLocality(uint32_t priority, std::vector<HostVector> hosts_per_locality,
+                              LocalityWeights weights, const HostVector& added,
+                              const HostVector& removed = {}) {
+    for (const auto& endpoint : added) {
+      endpoint->priority(priority);
+    }
+    auto localities = makeHostsPerLocality(std::move(hosts_per_locality));
+    auto hosts = makeHostsFromHostsPerLocality(localities);
+    auto locality_weights = std::make_shared<const LocalityWeights>(std::move(weights));
+    for (auto* priorities : {&main_priorities_, &worker_priorities_}) {
+      priorities->updateHosts(priority,
+                              updateHostsParams(hosts, localities,
+                                                std::make_shared<const HealthyHostVector>(*hosts),
+                                                localities),
+                              locality_weights, added, removed);
+    }
+  }
+
+  void report(const HostSharedPtr& host, double qps) {
+    // All subsets and fallback pickers use the same report data attached by the main-thread child.
+    ASSERT_EQ(host->lbPolicyDataCount(), 1);
+    xds::data::orca::v3::OrcaLoadReport report;
+    report.set_application_utilization(1);
+    report.set_rps_fractional(qps);
+    ASSERT_OK(host->lbPolicyDataAt(0)->onOrcaLoadReport(report, std::nullopt));
+  }
+
+  void tickAt(std::chrono::seconds elapsed) {
+    simTime().setMonotonicTime(start_ + elapsed);
+    timer_->invokeCallback();
+  }
+
+  std::vector<uint32_t> pickCounts(const Metadata& match, const HostVector& expected,
+                                   uint32_t priority = 0) {
+    TestMetadataMatchCriteria criteria(match);
+    NiceMock<MockLoadBalancerContext> context;
+    HealthyAndDegradedLoad load{HealthyLoad({0, 0}), DegradedLoad({0, 0})};
+    load.healthy_priority_load_.get()[priority] = 100;
+    ON_CALL(context, metadataMatchCriteria()).WillByDefault(Return(&criteria));
+    ON_CALL(context, determinePriorityLoad(testing::_, testing::_, testing::_))
+        .WillByDefault(ReturnRef(load));
+    std::vector<uint32_t> counts(expected.size());
+    for (uint32_t i = 0; i < 120; ++i) {
+      const auto selected = worker_lb_->chooseHost(&context).host;
+      const auto it = std::find(expected.begin(), expected.end(), selected);
+      if (it == expected.end()) {
+        ADD_FAILURE() << "Selected an endpoint outside the expected subset and priority";
+        break;
+      }
+      ++counts[it - expected.begin()];
+    }
+    return counts;
+  }
+
+  NiceMock<Event::MockDispatcher> dispatcher_;
+  ThreadLocal::InstanceImpl tls_;
+  const MonotonicTime start_{simTime().monotonicTime()};
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
+  std::shared_ptr<NiceMock<MockClusterInfo>> info_ = std::make_shared<NiceMock<MockClusterInfo>>();
+  NiceMock<Runtime::MockLoader> runtime_;
+  NiceMock<Random::MockRandomGenerator> random_;
+  PrioritySetImpl main_priorities_;
+  PrioritySetImpl worker_priorities_;
+  Event::MockTimer* timer_{};
+  LoadBalancerConfigPtr config_;
+  ThreadAwareLoadBalancerPtr main_lb_;
+  LoadBalancerPtr worker_lb_;
+};
+
+TEST_F(SubsetOrcaTest, OverlappingSubsetsAndFallbackUseTheirOwnMedian) {
+  const auto low = host(80, {{"version", "blue"}});
+  const auto medium = host(81, {{"version", "blue"}, {"stage", "canary"}});
+  const auto high = host(82, {{"stage", "canary"}});
+  const auto missing = host(83, {{"version", "blue"}, {"stage", "canary"}});
+  const auto outside = host(84, {{"version", "green"}});
+  missing->weight(9);
+  const HostVector hosts{low, medium, high, missing, outside};
+  updateHosts(0, hosts, hosts);
+  initialize();
+  ASSERT_NE(worker_lb_, nullptr);
+  report(low, 2);
+  report(medium, 6);
+  report(high, 18);
+  report(outside, 30);
+
+  const Metadata blue{{"version", "blue"}};
+  const Metadata canary{{"stage", "canary"}};
+  const HostVector blue_hosts{low, medium, missing};
+  const HostVector canary_hosts{medium, high, missing};
+  tickAt(std::chrono::seconds(1));
+  EXPECT_THAT(pickCounts(blue, blue_hosts), testing::ElementsAre(40, 40, 40));
+
+  tickAt(std::chrono::seconds(2));
+  const auto weighted =
+      testing::ElementsAre(pickCountNear(20), pickCountNear(60), pickCountNear(40));
+  EXPECT_THAT(pickCounts(blue, blue_hosts), weighted);
+  EXPECT_THAT(pickCounts(canary, canary_hosts), weighted);
+  EXPECT_THAT(pickCounts({}, canary_hosts), weighted);
+
+  report(high, 60);
+  tickAt(std::chrono::seconds(3));
+  EXPECT_THAT(pickCounts(blue, blue_hosts), weighted);
+  EXPECT_EQ(low->weight(), 2);
+  EXPECT_EQ(medium->weight(), 6);
+  EXPECT_EQ(high->weight(), 60);
+  // Host::weight() gets the cluster-wide median (18), while subset blue uses its own median (4).
+  EXPECT_EQ(missing->weight(), 18);
+  EXPECT_EQ(outside->weight(), 30);
+
+  // The worker owns the child factory even after the main-thread child has been removed.
+  main_lb_.reset();
+  const Metadata red{{"version", "red"}};
+  auto red_metadata = std::make_shared<const envoy::config::core::v3::Metadata>(metadata(red));
+  for (const auto& endpoint : blue_hosts) {
+    endpoint->metadata(red_metadata);
+  }
+  updateHosts(0, hosts, {});
+  EXPECT_THAT(pickCounts(red, blue_hosts), weighted);
+}
+
+TEST_F(SubsetOrcaTest, ExpiryAndMetadataChangesRecomputeTheMedianWithinEachPriority) {
+  const Metadata blue{{"version", "blue"}};
+  const auto low = host(80, blue);
+  const auto expiring = host(81, blue);
+  const auto missing = host(82, blue);
+  const auto outside = host(83, {{"version", "green"}});
+  const auto failover_reporter = host(84, blue);
+  const auto failover_missing = host(85, blue);
+  const HostVector primary{low, expiring, missing, outside};
+  const HostVector failover{failover_reporter, failover_missing};
+  updateHosts(0, primary, primary);
+  updateHosts(1, failover, failover);
+  initialize();
+  ASSERT_NE(worker_lb_, nullptr);
+  report(low, 2);
+  report(expiring, 6);
+  report(outside, 10);
+  report(failover_reporter, 100);
+  tickAt(std::chrono::seconds(2));
+  EXPECT_THAT(pickCounts(blue, {low, expiring, missing}),
+              testing::ElementsAre(pickCountNear(20), pickCountNear(60), pickCountNear(40)));
+  EXPECT_THAT(pickCounts(blue, failover, 1), testing::ElementsAre(60, 60));
+
+  tickAt(std::chrono::seconds(4));
+  report(low, 2);
+  report(outside, 10);
+  report(failover_reporter, 100);
+  // The expired report was 6, also the cluster-wide median. Inside the subset, only 2 is valid.
+  tickAt(std::chrono::seconds(6));
+  EXPECT_THAT(pickCounts(blue, {low, expiring, missing}), testing::ElementsAre(40, 40, 40));
+
+  outside->metadata(std::make_shared<const envoy::config::core::v3::Metadata>(metadata(blue)));
+  updateHosts(0, primary, {});
+  EXPECT_THAT(pickCounts(blue, primary),
+              testing::ElementsAre(pickCountNear(10), pickCountNear(30), pickCountNear(30),
+                                   pickCountNear(50)));
+
+  updateHosts(0, {low, expiring, missing}, {}, {outside});
+  EXPECT_THAT(pickCounts(blue, {low, expiring, missing}), testing::ElementsAre(40, 40, 40));
+}
+
+TEST_F(SubsetOrcaTest, ClampsZeroTruncatedReportsAndMedianToOne) {
+  const Metadata blue{{"version", "blue"}};
+  const auto fractional = host(80, blue);
+  const auto reporter = host(81, blue);
+  const auto missing = host(82, blue);
+  const HostVector hosts{fractional, reporter, missing};
+  updateHosts(0, hosts, hosts);
+  initialize();
+  ASSERT_NE(worker_lb_, nullptr);
+
+  report(fractional, 0.5);
+  report(reporter, 6);
+  tickAt(std::chrono::seconds(2));
+  // The fractional weight truncates to zero. It contributes to the median (3) but gets weight 1.
+  EXPECT_THAT(pickCounts(blue, hosts),
+              testing::ElementsAre(pickCountNear(12), pickCountNear(72), pickCountNear(36)));
+
+  report(reporter, 1);
+  tickAt(std::chrono::seconds(3));
+  // The median of 0 and 1 also truncates to zero and is clamped to 1.
+  EXPECT_THAT(pickCounts(blue, hosts), testing::ElementsAre(40, 40, 40));
+}
+
+TEST_F(SubsetOrcaTest, WrrLocalityPreservesConfiguredLocalityWeightsWhenFilteringHosts) {
+  const Metadata blue{{"version", "blue"}};
+  const auto low = host(80, blue, "first");
+  const auto high = host(81, blue, "first");
+  const auto other_locality = host(82, blue, "second");
+  const auto outside = host(83, {{"version", "green"}}, "second");
+  updateHostsPerLocality(0, {{low, high}, {other_locality, outside}}, {1, 3},
+                         {low, high, other_locality, outside});
+  initialize(/*wrr_locality=*/true);
+  ASSERT_NE(worker_lb_, nullptr);
+
+  report(low, 2);
+  report(high, 4);
+  tickAt(std::chrono::seconds(2));
+  // Locality weights split the picks 30:90, then ORCA splits the first locality's 30 picks 1:2.
+  EXPECT_THAT(pickCounts(blue, {low, high, other_locality}),
+              testing::ElementsAre(pickCountNear(10), pickCountNear(20), pickCountNear(90)));
+}
+
+TEST_F(SubsetOrcaTest, SlowStartScalesTheSubsetOrcaWeight) {
+  const Metadata blue{{"version", "blue"}};
+  const auto established = host(80, blue);
+  established->setLastHcPassTime(start_ + std::chrono::seconds(0));
+  updateHosts(0, {established}, {established});
+  initialize(/*wrr_locality=*/false, R"EOF(
+  slow_start_config:
+    slow_start_window: 4s
+    min_weight_percent:
+      value: 50
+)EOF");
+  ASSERT_NE(worker_lb_, nullptr);
+  report(established, 4);
+  tickAt(std::chrono::seconds(3));
+
+  const auto newcomer = host(81, blue);
+  updateHosts(0, {established, newcomer}, {newcomer});
+  report(newcomer, 8);
+  tickAt(std::chrono::seconds(5));
+  // Halfway through slow start, the newcomer's weight is 8 * 0.5.
+  EXPECT_THAT(pickCounts(blue, {established, newcomer}),
+              testing::ElementsAre(pickCountNear(60), pickCountNear(60)));
+
+  report(established, 4);
+  tickAt(std::chrono::seconds(8));
+  EXPECT_THAT(pickCounts(blue, {established, newcomer}),
+              testing::ElementsAre(pickCountNear(40), pickCountNear(80)));
+}
 
 TEST(LoadBalancerSubsetInfoImplTest, KeysSubsetFallbackValid) {
   auto subset_config = envoy::config::cluster::v3::Cluster::LbSubsetConfig::default_instance();

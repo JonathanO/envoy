@@ -16,14 +16,16 @@ class LbFactory : public Upstream::LoadBalancerFactory {
 public:
   LbFactory(const Upstream::SubsetLoadBalancerConfig& subset_config,
             const Upstream::ClusterInfo& cluster_info, Runtime::Loader& runtime,
-            Random::RandomGenerator& random, TimeSource& time_source)
+            Random::RandomGenerator& random, TimeSource& time_source,
+            Upstream::LoadBalancerFactorySharedPtr child_factory)
       : subset_config_(subset_config), cluster_info_(cluster_info), runtime_(runtime),
-        random_(random), time_source_(time_source) {}
+        random_(random), time_source_(time_source), child_factory_(std::move(child_factory)) {}
 
   Upstream::LoadBalancerPtr create(Upstream::LoadBalancerParams params) override {
     return std::make_unique<Upstream::SubsetLoadBalancer>(
         subset_config_, cluster_info_, params.priority_set, params.local_priority_set,
-        cluster_info_.lbStats(), cluster_info_.statsScope(), runtime_, random_, time_source_);
+        cluster_info_.lbStats(), cluster_info_.statsScope(), runtime_, random_, time_source_,
+        child_factory_);
   }
   bool recreateOnHostChangeDeprecated() const override { return false; }
 
@@ -34,24 +36,30 @@ private:
   Runtime::Loader& runtime_;
   Random::RandomGenerator& random_;
   TimeSource& time_source_;
+  const Upstream::LoadBalancerFactorySharedPtr child_factory_;
 };
 
 class ThreadAwareLb : public Upstream::ThreadAwareLoadBalancer {
 public:
-  ThreadAwareLb(Upstream::LoadBalancerFactorySharedPtr factory) : factory_(std::move(factory)) {}
+  ThreadAwareLb(Upstream::LoadBalancerFactorySharedPtr factory,
+                Upstream::ThreadAwareLoadBalancerPtr child)
+      : factory_(std::move(factory)), child_(std::move(child)) {}
 
   Upstream::LoadBalancerFactorySharedPtr factory() override { return factory_; }
-  absl::Status initialize() override { return absl::OkStatus(); }
+  absl::Status initialize() override {
+    return child_ != nullptr ? child_->initialize() : absl::OkStatus();
+  }
 
 private:
   Upstream::LoadBalancerFactorySharedPtr factory_;
+  Upstream::ThreadAwareLoadBalancerPtr child_;
 };
 
 Upstream::ThreadAwareLoadBalancerPtr
 SubsetLbFactory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
-                        const Upstream::ClusterInfo& cluster_info, const Upstream::PrioritySet&,
-                        Runtime::Loader& runtime, Random::RandomGenerator& random,
-                        TimeSource& time_source) {
+                        const Upstream::ClusterInfo& cluster_info,
+                        const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
+                        Random::RandomGenerator& random, TimeSource& time_source) {
 
   const auto* typed_config =
       dynamic_cast<const Upstream::SubsetLoadBalancerConfig*>(lb_config.ptr());
@@ -60,14 +68,11 @@ SubsetLbFactory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
   ASSERT(typed_config != nullptr,
          "Invalid load balancing policy configuration for subset load balancer");
 
-  // Create the load balancer factory that will be used to create the load balancer in the workers.
-  auto lb_factory =
-      std::make_shared<LbFactory>(*typed_config, cluster_info, runtime, random, time_source);
-
-  // Move and store the load balancer factory in the thread aware load balancer. This thread aware
-  // load balancer is simply a wrapper of the load balancer factory for subset lb and no actual
-  // logic is implemented.
-  return std::make_unique<ThreadAwareLb>(std::move(lb_factory));
+  auto child =
+      typed_config->createSharedChild(cluster_info, priority_set, runtime, random, time_source);
+  auto lb_factory = std::make_shared<LbFactory>(*typed_config, cluster_info, runtime, random,
+                                                time_source, child ? child->factory() : nullptr);
+  return std::make_unique<ThreadAwareLb>(std::move(lb_factory), std::move(child));
 }
 
 absl::StatusOr<Upstream::LoadBalancerConfigPtr>

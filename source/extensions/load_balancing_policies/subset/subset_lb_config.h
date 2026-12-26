@@ -232,6 +232,15 @@ public:
         makeOptRefFromPtr<const Upstream::LoadBalancerConfig>(child_lb_config_.get()), cluster_info,
         child_priority_set, runtime, random, time_source);
   }
+  ThreadAwareLoadBalancerPtr createSharedChild(const ClusterInfo& cluster_info,
+                                               const PrioritySet& priority_set,
+                                               Runtime::Loader& runtime,
+                                               Random::RandomGenerator& random,
+                                               TimeSource& time_source) const {
+    return child_lb_factory_->createForSubset(
+        makeOptRefFromPtr<const LoadBalancerConfig>(child_lb_config_.get()), cluster_info,
+        priority_set, runtime, random, time_source);
+  }
   std::string childLoadBalancerName() const { return child_lb_factory_->name(); }
 
   const LoadBalancerSubsetInfo& subsetInfo() const { return *subset_info_; }

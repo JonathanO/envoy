@@ -33,12 +33,23 @@ public:
       const envoy::extensions::load_balancing_policies::round_robin::v3::RoundRobin&
           round_robin_config,
       TimeSource& time_source)
+      : RoundRobinLoadBalancer(priority_set, local_priority_set, stats, runtime, random,
+                               healthy_panic_threshold, round_robin_config, time_source,
+                               DeferInitialization{}) {
+    initialize();
+  }
+
+protected:
+  struct DeferInitialization {};
+  RoundRobinLoadBalancer(const PrioritySet& priority_set, const PrioritySet* local_priority_set,
+                         ClusterLbStats& stats, Runtime::Loader& runtime,
+                         Random::RandomGenerator& random, uint32_t healthy_panic_threshold,
+                         const RoundRobinLbProto& round_robin_config, TimeSource& time_source,
+                         DeferInitialization)
       : EdfLoadBalancerBase(
             priority_set, local_priority_set, stats, runtime, random, healthy_panic_threshold,
             LoadBalancerConfigHelper::localityLbConfigFromProto(round_robin_config),
-            LoadBalancerConfigHelper::slowStartConfigFromProto(round_robin_config), time_source) {
-    initialize();
-  }
+            LoadBalancerConfigHelper::slowStartConfigFromProto(round_robin_config), time_source) {}
 
 private:
   void refreshHostSource(const HostsSource& source) override {
@@ -50,11 +61,12 @@ private:
     // index.
     peekahead_index_ = 0;
   }
-  double hostWeight(const Host& host) const override {
+  double hostWeight(const Host& host, uint32_t priority) const override {
+    const uint32_t weight = baseHostWeight(host, priority);
     if (!noHostsAreInSlowStart()) {
-      return applySlowStartFactor(host.weight(), host);
+      return applySlowStartFactor(weight, host);
     }
-    return host.weight();
+    return weight;
   }
 
   HostConstSharedPtr unweightedHostPeek(const HostVector& hosts_to_use,

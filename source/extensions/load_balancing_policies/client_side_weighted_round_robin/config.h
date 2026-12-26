@@ -33,6 +33,16 @@ public:
         lb_config, cluster_info, priority_set, runtime, random, time_source);
   }
 
+  Upstream::ThreadAwareLoadBalancerPtr
+  createForSubset(OptRef<const Upstream::LoadBalancerConfig> lb_config,
+                  const Upstream::ClusterInfo& cluster_info,
+                  const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
+                  Random::RandomGenerator& random, TimeSource& time_source) override {
+    return std::make_unique<Upstream::ClientSideWeightedRoundRobinLoadBalancer>(
+        lb_config, cluster_info, priority_set, runtime, random, time_source,
+        /*for_subset=*/true);
+  }
+
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>
   loadConfig(Server::Configuration::ServerFactoryContext& context,
              const Protobuf::Message& config) override {

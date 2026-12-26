@@ -49,10 +49,8 @@ public:
 class WrrLocalityLoadBalancer : public ThreadAwareLoadBalancer,
                                 protected Loggable<::Envoy::Logger::Id::upstream> {
 public:
-  WrrLocalityLoadBalancer(OptRef<const Upstream::LoadBalancerConfig> lb_config,
-                          const Upstream::ClusterInfo& cluster_info,
-                          const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
-                          Envoy::Random::RandomGenerator& random, TimeSource& time_source);
+  WrrLocalityLoadBalancer(const Upstream::ClusterInfo& cluster_info,
+                          Upstream::ThreadAwareLoadBalancerPtr endpoint_picking_policy);
 
   // {Upstream::ThreadAwareLoadBalancer} Interface implementation.
   Upstream::LoadBalancerFactorySharedPtr factory() override { return factory_; }

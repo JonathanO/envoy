@@ -33,6 +33,7 @@ envoy_cc_library(
         "//source/extensions/load_balancing_policies/common:orca_oob_manager_lib",
         "//source/extensions/load_balancing_policies/common:orca_weight_manager_lib",
         "//source/extensions/load_balancing_policies/round_robin:round_robin_lb_lib",
+        "@abseil-cpp//absl/container:flat_hash_map",
         "@envoy_api//envoy/extensions/load_balancing_policies/client_side_weighted_round_robin/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/load_balancing_policies/round_robin/v3:pkg_cc_proto",
     ],

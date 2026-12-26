@@ -38,7 +38,7 @@ public:
                      const Upstream::ClusterInfo& cluster_info, const PrioritySet& priority_set,
                      const PrioritySet* local_priority_set, ClusterLbStats& stats,
                      Stats::Scope& scope, Runtime::Loader& runtime, Random::RandomGenerator& random,
-                     TimeSource& time_source);
+                     TimeSource& time_source, LoadBalancerFactorySharedPtr child_factory = nullptr);
   ~SubsetLoadBalancer() override;
 
   // Upstream::LoadBalancer
@@ -350,6 +350,9 @@ private:
   Runtime::Loader& runtime_;
   Random::RandomGenerator& random_;
   TimeSource& time_source_;
+
+  // Keeps the shared child factory and its TLS alive until all filtered pickers are destroyed.
+  const LoadBalancerFactorySharedPtr child_factory_;
 
   const envoy::config::cluster::v3::Cluster::LbSubsetConfig::LbSubsetFallbackPolicy
       fallback_policy_;

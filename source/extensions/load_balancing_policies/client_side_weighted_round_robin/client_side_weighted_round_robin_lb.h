@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "envoy/extensions/load_balancing_policies/client_side_weighted_round_robin/v3/client_side_weighted_round_robin.pb.h"
 #include "envoy/extensions/load_balancing_policies/round_robin/v3/round_robin.pb.h"
 #include "envoy/thread_local/thread_local.h"
@@ -12,6 +14,7 @@
 #include "source/extensions/load_balancing_policies/common/orca_weight_manager.h"
 #include "source/extensions/load_balancing_policies/round_robin/round_robin_lb.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 
 namespace Envoy {
@@ -56,6 +59,10 @@ public:
  */
 class ClientSideWeightedRoundRobinLoadBalancer : public Upstream::ThreadAwareLoadBalancer,
                                                  protected Logger::Loggable<Logger::Id::upstream> {
+  using OrcaHostLbPolicyData = Extensions::LoadBalancingPolicies::Common::OrcaHostLbPolicyData;
+  using OrcaWeightManager = Extensions::LoadBalancingPolicies::Common::OrcaWeightManager;
+  using EffectiveWeights = absl::flat_hash_map<const Host*, uint32_t>;
+
 public:
   // Thread local shim to store callbacks for weight updates of worker local lb.
   class ThreadLocalShim : public Envoy::ThreadLocal::ThreadLocalObject {
@@ -69,23 +76,31 @@ public:
     WorkerLocalLb(const PrioritySet& priority_set, const PrioritySet* local_priority_set,
                   ClusterLbStats& stats, Runtime::Loader& runtime, Random::RandomGenerator& random,
                   const CommonLbConfig& common_config, const RoundRobinConfig& round_robin_config,
-                  TimeSource& time_source, OptRef<ThreadLocalShim> tls_shim);
+                  TimeSource& time_source, OptRef<ThreadLocalShim> tls_shim,
+                  bool for_subset = false);
 
   private:
     friend class ClientSideWeightedRoundRobinLoadBalancerFriend;
+    void refresh(uint32_t priority) override;
+    uint32_t baseHostWeight(const Host& host, uint32_t priority) const override;
+    bool updateSubsetWeights(const HostSet& host_set);
+
+    const bool for_subset_;
+    // Each scheduler uses the same effective weights for construction and subsequent picks.
+    std::vector<EffectiveWeights> subset_weights_;
     Common::CallbackHandlePtr apply_weights_cb_handle_;
   };
 
   // Factory used to create worker-local load balancer on the worker thread.
   class WorkerLocalLbFactory : public Upstream::LoadBalancerFactory {
   public:
-    WorkerLocalLbFactory(const Upstream::ClusterInfo& cluster_info,
-                         const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
+    WorkerLocalLbFactory(const Upstream::ClusterInfo& cluster_info, Runtime::Loader& runtime,
                          Envoy::Random::RandomGenerator& random, TimeSource& time_source,
                          ThreadLocal::SlotAllocator& tls,
-                         const RoundRobinConfig& round_robin_config)
-        : cluster_info_(cluster_info), priority_set_(priority_set), runtime_(runtime),
-          random_(random), time_source_(time_source), round_robin_config_(round_robin_config) {
+                         const RoundRobinConfig& round_robin_config, bool for_subset)
+        : cluster_info_(cluster_info), runtime_(runtime), random_(random),
+          time_source_(time_source), round_robin_config_(round_robin_config),
+          for_subset_(for_subset) {
       tls_ = ThreadLocal::TypedSlot<ThreadLocalShim>::makeUnique(tls);
       tls_->set([](Envoy::Event::Dispatcher&) { return std::make_shared<ThreadLocalShim>(); });
     }
@@ -101,12 +116,13 @@ public:
 
     std::unique_ptr<Envoy::ThreadLocal::TypedSlot<ThreadLocalShim>> tls_;
 
+  private:
     const Upstream::ClusterInfo& cluster_info_;
-    const Upstream::PrioritySet& priority_set_;
     Runtime::Loader& runtime_;
     Envoy::Random::RandomGenerator& random_;
     TimeSource& time_source_;
     const RoundRobinConfig round_robin_config_;
+    const bool for_subset_;
   };
 
 public:
@@ -115,7 +131,7 @@ public:
                                            const Upstream::PrioritySet& priority_set,
                                            Runtime::Loader& runtime,
                                            Envoy::Random::RandomGenerator& random,
-                                           TimeSource& time_source);
+                                           TimeSource& time_source, bool for_subset = false);
 
 private:
   friend class ClientSideWeightedRoundRobinLoadBalancerFriend;
@@ -128,8 +144,7 @@ private:
   std::shared_ptr<WorkerLocalLbFactory> factory_;
 
   // ORCA weight manager handles all weight computation and host data management.
-  std::unique_ptr<Extensions::LoadBalancingPolicies::Common::OrcaWeightManager>
-      orca_weight_manager_;
+  std::unique_ptr<OrcaWeightManager> orca_weight_manager_;
 
   // ORCA out-of-band manager. Constructed only when enable_oob_load_report is true; null
   // otherwise. Delivers decoded OOB reports through each host's HostLbPolicyData::onOrcaLoadReport,

@@ -6,14 +6,10 @@ namespace LoadBalancingPolicies {
 namespace WrrLocality {
 
 WrrLocalityLoadBalancer::WrrLocalityLoadBalancer(
-    OptRef<const Upstream::LoadBalancerConfig> lb_config, const Upstream::ClusterInfo& cluster_info,
-    const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
-    Envoy::Random::RandomGenerator& random, TimeSource& time_source) {
-  const auto* typed_lb_config = dynamic_cast<const WrrLocalityLbConfig*>(lb_config.ptr());
-  ASSERT(typed_lb_config != nullptr);
-  endpoint_picking_policy_ = typed_lb_config->endpoint_picking_policy_factory_.create(
-      *typed_lb_config->endpoint_picking_policy_config_, cluster_info, priority_set, runtime,
-      random, time_source);
+    const Upstream::ClusterInfo& cluster_info,
+    Upstream::ThreadAwareLoadBalancerPtr endpoint_picking_policy)
+    : endpoint_picking_policy_(std::move(endpoint_picking_policy)) {
+  ASSERT(endpoint_picking_policy_ != nullptr);
   factory_ =
       std::make_shared<WorkerLocalLbFactory>(cluster_info, endpoint_picking_policy_->factory());
 }

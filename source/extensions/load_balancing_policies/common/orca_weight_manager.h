@@ -1,8 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -114,10 +117,27 @@ struct OrcaHostLbPolicyData : public Envoy::Upstream::HostLbPolicyData {
     return weight_;
   }
 
+  // Record the main-thread-validated weight before clamping to 1, or nullopt while in blackout or
+  // expired. Returns true when validity or value changes.
+  bool setValidWeight(std::optional<uint32_t> weight) {
+    const int64_t encoded = weight.has_value() ? static_cast<int64_t>(*weight) : kInvalidWeight;
+    return valid_weight_.exchange(encoded, std::memory_order_relaxed) != encoded;
+  }
+
+  std::optional<uint32_t> validWeight() const {
+    const int64_t encoded = valid_weight_.load(std::memory_order_relaxed);
+    if (encoded == kInvalidWeight) {
+      return std::nullopt;
+    }
+    return static_cast<uint32_t>(encoded);
+  }
+
   OrcaLoadReportHandlerSharedPtr report_handler_;
 
   // Weight as calculated from the last load report.
   std::atomic<uint32_t> weight_ = 1;
+  // Last report weight validated by the main-thread timer/update, or kInvalidWeight (-1).
+  std::atomic<int64_t> valid_weight_{kInvalidWeight};
   // Time when the weight is first updated. The weight is invalid if it is within of
   // `blackout_period_`.
   std::atomic<MonotonicTime> non_empty_since_ = kDefaultNonEmptySince;
@@ -125,6 +145,7 @@ struct OrcaHostLbPolicyData : public Envoy::Upstream::HostLbPolicyData {
   // `expiration_period_`.
   std::atomic<MonotonicTime> last_update_time_ = kDefaultLastUpdateTime;
 
+  static constexpr int64_t kInvalidWeight = -1;
   static constexpr MonotonicTime kDefaultNonEmptySince = MonotonicTime::max();
   static constexpr MonotonicTime kDefaultLastUpdateTime = MonotonicTime::min();
 };
@@ -154,6 +175,9 @@ public:
   static std::optional<uint32_t> getWeightIfValidFromHost(const Upstream::Host& host,
                                                           MonotonicTime max_non_empty_since,
                                                           MonotonicTime min_last_update_time);
+
+  // Reorders the weights to find the median. With no valid weights, use one.
+  static uint32_t medianWeight(std::vector<uint32_t>& weights);
 
 private:
   // Add LB policy data to all hosts that don't already have it.

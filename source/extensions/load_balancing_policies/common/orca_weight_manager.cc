@@ -168,6 +168,20 @@ void OrcaWeightManager::updateWeightsOnMainThread() {
   }
 }
 
+uint32_t OrcaWeightManager::medianWeight(std::vector<uint32_t>& weights) {
+  if (weights.empty()) {
+    return 1;
+  }
+  const auto median_it = weights.begin() + weights.size() / 2;
+  std::nth_element(weights.begin(), median_it, weights.end());
+  if (weights.size() % 2 == 1) {
+    return *median_it;
+  }
+  const auto lower_median_it = std::max_element(weights.begin(), median_it);
+  // Use uint64_t to avoid potential overflow of the weights sum.
+  return static_cast<uint32_t>((static_cast<uint64_t>(*lower_median_it) + *median_it) / 2);
+}
+
 bool OrcaWeightManager::updateWeightsOnHosts(const Upstream::HostVector& hosts) {
   std::vector<uint32_t> weights;
   Upstream::HostVector hosts_with_default_weight;
@@ -185,15 +199,24 @@ bool OrcaWeightManager::updateWeightsOnHosts(const Upstream::HostVector& hosts) 
   // Scan through all hosts and update their weights if they are valid.
   for (const auto& host_ptr : hosts) {
     // Get client side weight or `nullopt` if it is invalid (see above).
+    auto client_side_data = host_ptr->typedLbPolicyData<OrcaHostLbPolicyData>();
     std::optional<uint32_t> client_side_weight =
-        getWeightIfValidFromHost(*host_ptr, max_non_empty_since, min_last_update_time);
+        client_side_data.has_value()
+            ? client_side_data->getWeightIfValid(max_non_empty_since, min_last_update_time)
+            : std::nullopt;
+    if (client_side_data.has_value() && client_side_data->setValidWeight(client_side_weight)) {
+      // A host becoming valid or expiring can change a subset median even when its cluster-wide
+      // Host::weight() already matched the prior or new cluster median.
+      weights_updated = true;
+    }
     // If `client_side_weight` is valid, then set it as the host weight and store it in
     // `weights` to calculate median valid weight across all hosts.
     if (client_side_weight.has_value()) {
       const uint32_t new_weight = client_side_weight.value();
       weights.push_back(new_weight);
-      if (new_weight != host_ptr->weight()) {
-        host_ptr->weight(new_weight);
+      const uint32_t effective_weight = std::max(1U, new_weight);
+      if (effective_weight != host_ptr->weight()) {
+        host_ptr->weight(effective_weight);
         ENVOY_LOG(trace, "updateWeights hostWeight {} = {}", getHostAddress(host_ptr.get()),
                   host_ptr->weight());
         weights_updated = true;
@@ -205,22 +228,7 @@ bool OrcaWeightManager::updateWeightsOnHosts(const Upstream::HostVector& hosts) 
   }
   // If some hosts don't have valid weight, then update them with default weight.
   if (!hosts_with_default_weight.empty()) {
-    // Calculate the default weight as median of all valid weights.
-    uint32_t default_weight = 1;
-    if (!weights.empty()) {
-      const auto median_it = weights.begin() + weights.size() / 2;
-      std::nth_element(weights.begin(), median_it, weights.end());
-      if (weights.size() % 2 == 1) {
-        default_weight = *median_it;
-      } else {
-        // If the number of weights is even, then the median is the average of the two middle
-        // elements.
-        const auto lower_median_it = std::max_element(weights.begin(), median_it);
-        // Use uint64_t to avoid potential overflow of the weights sum.
-        default_weight = static_cast<uint32_t>(
-            (static_cast<uint64_t>(*lower_median_it) + static_cast<uint64_t>(*median_it)) / 2);
-      }
-    }
+    const uint32_t default_weight = std::max(1U, medianWeight(weights));
     // Update the hosts with default weight.
     for (const auto& host_ptr : hosts_with_default_weight) {
       if (default_weight != host_ptr->weight()) {

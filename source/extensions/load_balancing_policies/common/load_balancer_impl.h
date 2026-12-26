@@ -552,10 +552,14 @@ protected:
 
   double applySlowStartFactor(double host_weight, const Host& host) const;
 
+  // Weight before any pick-time adjustments, such as slow start or active request bias.
+  virtual uint32_t baseHostWeight(const Host& host, uint32_t) const { return host.weight(); }
+
 private:
   friend class EdfLoadBalancerBasePeer;
   virtual void refreshHostSource(const HostsSource& source) PURE;
-  virtual double hostWeight(const Host& host) const PURE;
+  virtual double hostWeight(const Host& host, uint32_t priority) const PURE;
+  bool hostWeightsAreEqual(const HostVector& hosts, uint32_t priority) const;
   virtual HostConstSharedPtr unweightedHostPeek(const HostVector& hosts_to_use,
                                                 const HostsSource& source) PURE;
   virtual HostConstSharedPtr unweightedHostPick(const HostVector& hosts_to_use,

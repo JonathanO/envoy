@@ -1,6 +1,8 @@
 #include "source/extensions/load_balancing_policies/client_side_weighted_round_robin/client_side_weighted_round_robin_lb.h"
 
+#include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/common/exception.h"
@@ -61,22 +63,84 @@ ClientSideWeightedRoundRobinLoadBalancer::WorkerLocalLb::WorkerLocalLb(
     const PrioritySet& priority_set, const PrioritySet* local_priority_set, ClusterLbStats& stats,
     Runtime::Loader& runtime, Random::RandomGenerator& random, const CommonLbConfig& common_config,
     const RoundRobinConfig& round_robin_config, TimeSource& time_source,
-    OptRef<ThreadLocalShim> tls_shim)
+    OptRef<ThreadLocalShim> tls_shim, bool for_subset)
     : RoundRobinLoadBalancer(priority_set, local_priority_set, stats, runtime, random,
                              PROTOBUF_PERCENT_TO_ROUNDED_INTEGER_OR_DEFAULT(
                                  common_config, healthy_panic_threshold, 100, 50),
-                             getRoundRobinConfig(common_config, round_robin_config), time_source) {
+                             getRoundRobinConfig(common_config, round_robin_config), time_source,
+                             DeferInitialization{}),
+      for_subset_(for_subset) {
+  initialize();
   if (tls_shim.has_value()) {
     apply_weights_cb_handle_ = tls_shim->apply_weights_cb_helper_.add([this]() {
-      // Refresh the EDF scheduler on the hosts in priority set of the
-      // worker-local load balancer on the worker thread.
       for (const HostSetPtr& host_set : priority_set_.hostSetsPerPriority()) {
-        if (host_set != nullptr) {
-          refresh(host_set->priority());
+        if (host_set != nullptr && (!for_subset_ || updateSubsetWeights(*host_set))) {
+          EdfLoadBalancerBase::refresh(host_set->priority());
         }
       }
     });
   }
+}
+
+void ClientSideWeightedRoundRobinLoadBalancer::WorkerLocalLb::refresh(uint32_t priority) {
+  const auto& host_sets = priority_set_.hostSetsPerPriority();
+  if (priority >= host_sets.size() || host_sets[priority] == nullptr) {
+    return;
+  }
+  if (for_subset_) {
+    updateSubsetWeights(*host_sets[priority]);
+  }
+  EdfLoadBalancerBase::refresh(priority);
+}
+
+bool ClientSideWeightedRoundRobinLoadBalancer::WorkerLocalLb::updateSubsetWeights(
+    const HostSet& host_set) {
+  const auto& hosts = host_set.hosts();
+  EffectiveWeights effective_weights;
+  effective_weights.reserve(hosts.size());
+  std::vector<uint32_t> reported_weights;
+  reported_weights.reserve(hosts.size());
+  for (const auto& host : hosts) {
+    const auto data = host->typedLbPolicyData<OrcaHostLbPolicyData>();
+    if (const auto weight = data.has_value() ? data->validWeight() : std::nullopt) {
+      reported_weights.push_back(*weight);
+      effective_weights.emplace(host.get(), std::max(1U, *weight));
+    }
+  }
+  if (effective_weights.size() != hosts.size()) {
+    const uint32_t default_weight = std::max(1U, OrcaWeightManager::medianWeight(reported_weights));
+    for (const auto& host : hosts) {
+      effective_weights.try_emplace(host.get(), default_weight);
+    }
+  }
+
+  const uint32_t priority = host_set.priority();
+  if (subset_weights_.size() <= priority) {
+    subset_weights_.resize(priority + 1);
+  }
+  auto& previous_weights = subset_weights_[priority];
+  if (effective_weights == previous_weights) {
+    return false;
+  }
+  previous_weights = std::move(effective_weights);
+  return true;
+}
+
+uint32_t
+ClientSideWeightedRoundRobinLoadBalancer::WorkerLocalLb::baseHostWeight(const Host& host,
+                                                                        uint32_t priority) const {
+  if (!for_subset_) {
+    return host.weight();
+  }
+  if (priority < subset_weights_.size()) {
+    const auto& weights = subset_weights_[priority];
+    const auto it = weights.find(&host);
+    if (it != weights.end()) {
+      return it->second;
+    }
+  }
+  IS_ENVOY_BUG("missing effective ORCA weight for a subset host");
+  return 1U;
 }
 
 Upstream::LoadBalancerPtr ClientSideWeightedRoundRobinLoadBalancer::WorkerLocalLbFactory::create(
@@ -89,7 +153,7 @@ ClientSideWeightedRoundRobinLoadBalancer::WorkerLocalLbFactory::createWithCommon
     const CommonLbConfig& common_lb_config, Upstream::LoadBalancerParams params) {
   return std::make_unique<Upstream::ClientSideWeightedRoundRobinLoadBalancer::WorkerLocalLb>(
       params.priority_set, params.local_priority_set, cluster_info_.lbStats(), runtime_, random_,
-      common_lb_config, round_robin_config_, time_source_, tls_->get());
+      common_lb_config, round_robin_config_, time_source_, tls_->get(), for_subset_);
 }
 
 void ClientSideWeightedRoundRobinLoadBalancer::WorkerLocalLbFactory::applyWeightsToAllWorkers() {
@@ -103,14 +167,14 @@ void ClientSideWeightedRoundRobinLoadBalancer::WorkerLocalLbFactory::applyWeight
 ClientSideWeightedRoundRobinLoadBalancer::ClientSideWeightedRoundRobinLoadBalancer(
     OptRef<const Upstream::LoadBalancerConfig> lb_config, const Upstream::ClusterInfo& cluster_info,
     const Upstream::PrioritySet& priority_set, Runtime::Loader& runtime,
-    Envoy::Random::RandomGenerator& random, TimeSource& time_source) {
+    Envoy::Random::RandomGenerator& random, TimeSource& time_source, bool for_subset) {
 
   const auto* typed_lb_config =
       dynamic_cast<const ClientSideWeightedRoundRobinLbConfig*>(lb_config.ptr());
   ASSERT(typed_lb_config != nullptr);
   factory_ = std::make_shared<WorkerLocalLbFactory>(
-      cluster_info, priority_set, runtime, random, time_source,
-      typed_lb_config->tls_slot_allocator_, typed_lb_config->round_robin_overrides_);
+      cluster_info, runtime, random, time_source, typed_lb_config->tls_slot_allocator_,
+      typed_lb_config->round_robin_overrides_, for_subset);
 
   // Build OrcaWeightManagerConfig from the typed lb config.
   Extensions::LoadBalancingPolicies::Common::OrcaWeightManagerConfig orca_config{
@@ -120,10 +184,9 @@ ClientSideWeightedRoundRobinLoadBalancer::ClientSideWeightedRoundRobinLoadBalanc
       typed_lb_config->weight_expiration_period,
       typed_lb_config->weight_update_period,
   };
-  orca_weight_manager_ =
-      std::make_unique<Extensions::LoadBalancingPolicies::Common::OrcaWeightManager>(
-          orca_config, priority_set, time_source, typed_lb_config->main_thread_dispatcher_,
-          [factory = factory_]() { factory->applyWeightsToAllWorkers(); });
+  orca_weight_manager_ = std::make_unique<OrcaWeightManager>(
+      orca_config, priority_set, time_source, typed_lb_config->main_thread_dispatcher_,
+      [factory = factory_]() { factory->applyWeightsToAllWorkers(); });
 
   // Init order relies on PrioritySetImpl::updateHosts() firing priority callbacks
   // (OrcaWeightManager attaches OrcaHostLbPolicyData) before member callbacks (OrcaOobManager

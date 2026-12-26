@@ -393,6 +393,18 @@ public:
          TimeSource& time_source) PURE;
 
   /**
+   * Opt in to a single main-thread instance for the subset policy. Its worker factory must
+   * support creating independent pickers with filtered priority sets. Returning null keeps the
+   * default behavior of creating a child policy separately for each subset on the worker.
+   */
+  virtual ThreadAwareLoadBalancerPtr createForSubset(OptRef<const LoadBalancerConfig>,
+                                                     const ClusterInfo&, const PrioritySet&,
+                                                     Runtime::Loader&, Random::RandomGenerator&,
+                                                     TimeSource&) {
+    return nullptr;
+  }
+
+  /**
    * This method is used to validate and create load balancer config from typed proto config.
    *
    * @return LoadBalancerConfigPtr a new load balancer config or error.
